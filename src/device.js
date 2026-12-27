@@ -77,6 +77,20 @@ const {
  * const status = await device.getStatus();
  * await device.close();
  */
+/**
+ * What a `Device` needs from its connection. `SerialConnection` is the default;
+ * `options.createConnection` may supply anything else with this shape.
+ *
+ * @typedef {object} DeviceConnection
+ * @property {boolean} isOpen Whether writes can be sent right now.
+ * @property {() => Promise<void>} open Opens the connection.
+ * @property {(text: string) => Promise<void>} write Sends text to the meter.
+ * @property {() => Promise<void>} close Closes the connection.
+ * @property {(event: 'data'|'close'|'error', listener: Function) => *} on
+ *   `data` carries decoded text (any chunking), `close` means the meter went
+ *   away, `error` carries an Error.
+ */
+
 class Device extends EventEmitter {
   /**
    * @param {string|import('./types').DeviceInfo} pathOrInfo Port path, or a
@@ -89,6 +103,12 @@ class Device extends EventEmitter {
    * @param {boolean} [options.allowLegacyFallback=true] Whether to retry failed
    *   requests at `proto=1`.
    * @param {number} [options.pollIntervalMs=250] Default monitoring interval.
+   * @param {(path: string, options: {baudRate: number}) => DeviceConnection} [options.createConnection]
+   *   Supplies the connection `open()` uses instead of opening the serial port
+   *   itself. Use it when something else owns the port, for example a hub that
+   *   shares one meter between several clients, or in tests. It is called on
+   *   every `open()`, so a device can be reopened after a close. See
+   *   {@link DeviceConnection} for what it must return.
    */
   constructor(pathOrInfo, options = {}) {
     super();
@@ -128,7 +148,13 @@ class Device extends EventEmitter {
       PROTOCOL_VERSION,
     );
 
-    /** @type {SerialConnection|null} */
+    if (options.createConnection !== undefined && typeof options.createConnection !== 'function') {
+      throw new DwmError('options.createConnection must be a function');
+    }
+    /** @type {((path: string, options: {baudRate: number}) => DeviceConnection)|null} */
+    this._createConnection = options.createConnection || null;
+
+    /** @type {DeviceConnection|null} */
     this.connection = null;
 
     /** @type {Map<string, {command: string, resolve: Function, reject: Function, timeoutId: NodeJS.Timeout}>} */
@@ -185,16 +211,42 @@ class Device extends EventEmitter {
   async open(options = {}) {
     if (this.isOpen) return this;
 
-    const connection = new SerialConnection(this.path, {
-      baudRate: this.baudRate,
+    const connection = this._createConnection
+      ? this._createConnection(this.path, { baudRate: this.baudRate })
+      : new SerialConnection(this.path, { baudRate: this.baudRate });
+
+    if (
+      !connection
+      || typeof connection.on !== 'function'
+      || typeof connection.open !== 'function'
+      || typeof connection.write !== 'function'
+      || typeof connection.close !== 'function'
+    ) {
+      throw new DwmError('createConnection must return an object with on, open, write and close');
+    }
+
+    // A connection that was replaced (closed, then reopened) must not reach into
+    // the device any more: its late events belong to nobody.
+    const isCurrent = () => this.connection === connection;
+    connection.on('data', (text) => {
+      if (isCurrent()) this._handleData(text);
+    });
+    connection.on('close', () => {
+      if (isCurrent()) this._handleClose();
+    });
+    connection.on('error', (error) => {
+      if (isCurrent()) this._emitError(error);
     });
 
-    connection.on('data', (text) => this._handleData(text));
-    connection.on('close', () => this._handleClose());
-    connection.on('error', (error) => this._emitError(error));
-
-    await connection.open();
+    // Set before opening so a reply that arrives during open() is not dropped;
+    // isOpen still follows the connection's own flag.
     this.connection = connection;
+    try {
+      await connection.open();
+    } catch (error) {
+      if (isCurrent()) this.connection = null;
+      throw error;
+    }
 
     if (options.probe === false) return this;
 
