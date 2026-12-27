@@ -281,6 +281,24 @@ await device.getPower('avg', { timeoutMs: 250, pacingMs: 0 });
 > latency of a `send()` is roughly twice its timeout. Pass
 > `allowLegacyFallback: false` when that matters.
 
+### Supplying the connection
+
+By default a `Device` opens the serial port itself. When something else owns the
+port (an application that shares one meter between several clients, or a test),
+pass `createConnection` and the device uses what it returns instead:
+
+```js
+const device = new Device(info, {
+  createConnection: (path, { baudRate }) => myConnectionFor(path),
+});
+```
+
+It is called on every `open()`. The object it returns needs `open()`, `write(text)`
+and `close()` returning promises, an `isOpen` flag, and `on()` for three events:
+`data` (decoded text, in any chunking), `close` (the meter went away) and `error`.
+Everything else (request matching, queueing, pacing, the proto=1 fallback and
+monitoring) works the same as over a serial port.
+
 ---
 
 ## Protocol v1 / v2
