@@ -575,6 +575,10 @@ class Device extends EventEmitter {
       }, timeoutMs);
       this._pending.set(requestId, { command, resolve, reject, timeoutId });
     });
+    // The device can close while the write below is still in progress. That
+    // rejects `response` before anything is waiting on it, so mark it handled
+    // here; the caller still receives the rejection through the return below.
+    response.catch(() => {});
 
     try {
       await this.connection.write(frame);
