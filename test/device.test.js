@@ -157,6 +157,28 @@ describe('device: a supplied connection', ({ test }) => {
     await device.close();
   });
 
+  test('closing while a write is in progress rejects the request and nothing else', async () => {
+    const { device, made } = makeDevice();
+    await device.open();
+    let finishWrite;
+    made[0].write = () => new Promise((resolve) => { finishWrite = resolve; });
+    const stray = [];
+    const onStray = (error) => stray.push(error);
+    process.on('unhandledRejection', onStray);
+    try {
+      const request = device.send('sys.id');
+      const outcome = assert.rejects(request, NotConnectedError);
+      await new Promise((resolve) => setImmediate(resolve)); // the write has started
+      await device.close();
+      await new Promise((resolve) => setTimeout(resolve, 20)); // long enough for a stray rejection to be reported
+      finishWrite();
+      await outcome;
+      assert.deepStrictEqual(stray, []);
+    } finally {
+      process.off('unhandledRejection', onStray);
+    }
+  });
+
   test('a failed open leaves the device closed and reports the cause', async () => {
     const { device } = makeDevice({ failOpen: true });
     await assert.rejects(() => device.open(), /port busy/);
